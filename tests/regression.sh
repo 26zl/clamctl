@@ -141,9 +141,10 @@ verified_snapshot() {
 }
 check 'helper executes verified bytes despite concurrent script edits' verified_snapshot
 
-export FAKE_ARGS="$TMP/scanner.args" FAKE_OUTPUT="$TMP/scanner.out" FAKE_EXIT=0
+export FAKE_ARGS="$TMP/scanner.args" FAKE_OUTPUT="$TMP/scanner.out" FAKE_EXIT=0 FAKE_CONFIRM_EXIT=1
 cat > "$TMP/scanner" <<'EOF'
 #!/bin/bash
+[ "${*: -2:1}" = -- ] && exit "${FAKE_CONFIRM_EXIT:-1}"
 printf '%s\n' "$@" > "$FAKE_ARGS"
 cat "$FAKE_OUTPUT"
 exit "$FAKE_EXIT"
@@ -223,6 +224,22 @@ watch_control_path() {
     WATCH_DIRS=("$root"); FIND_DATALESS=()
     rejects watch_candidates
 }
+forged_record() {
+    local victim="$TMP/victim"
+    printf 'synthetic\n' > "$victim"; chmod 640 "$victim"
+    printf '%s\n%s: Synthetic.Signature FOUND\nSCAN SUMMARY\nKnown viruses: 1\n' "$TMP/decoy" "$victim" > "$FAKE_OUTPUT"
+    FAKE_EXIT=1 FAKE_CONFIRM_EXIT=0
+    scan_paths manual quarantine "$TMP"
+    [ -f "$victim" ] && [ "$(stat -f %Lp "$victim")" = 640 ] && [ ! -s "$MANIFEST" ] && [ "$SCAN_RESULT_FAILED" = 1 ]
+}
+confirmed_record() {
+    local file="$TMP/infected"
+    printf 'synthetic\n' > "$file"
+    printf '%s: Synthetic.Signature FOUND\nSCAN SUMMARY\nKnown viruses: 1\n' "$file" > "$FAKE_OUTPUT"
+    FAKE_EXIT=1 FAKE_CONFIRM_EXIT=1
+    scan_paths manual quarantine "$TMP"
+    [ ! -e "$file" ] && [ -e "$file$QUARANTINE_SUFFIX" ] && [ "$SCAN_RESULT_QUARANTINED" = 1 ]
+}
 shared_lock() {
     /bin/bash -c 'sleep 10' &
     local pid=$! rc
@@ -241,6 +258,8 @@ check 'background report-only is rejected before scheduling' background_override
 check 'forced quick request survives automatic scan selection' forced_quick
 check 'watch filters first scan and retries failed incremental scan' watch_filtering
 check 'watch rejects control characters in parent directories' watch_control_path
+check 'quarantine ignores a record forged through a newline in a file name' forged_record
+check 'confirmed detection is quarantined' confirmed_record
 check 'watch and manual scans respect the same live lock' shared_lock
 
 printf '\npassed: %s  failed: %s\n' "$PASS" "$FAIL"
