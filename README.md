@@ -29,8 +29,9 @@ unless you ask for one, and `clamctl uninstall` removes it again.
   Mac was powered off for is caught up later that day.
 - Quarantines in place (renamed, made unreadable) with `restore`, keeps a
   threat log and sends macOS notifications.
-- `clamctl doctor` checks jobs, signatures and folder permissions;
-  `clamctl pause 2h` mutes scans while you render or game.
+- `clamctl doctor` checks jobs, signatures and folder permissions, and scans warn
+  when the signatures are more than a week old. `clamctl pause 2h` mutes scans
+  while you render or game.
 
 Background jobs use launchd's `ProcessType Background`: efficiency cores only
 on Apple Silicon, and I/O that yields to whatever you are doing. In the default
@@ -112,7 +113,7 @@ rejected. The settings most people touch:
 | `FULL_SCAN_EVERY_DAYS` | 7 | full scan interval |
 | `QUICK_SCAN_PATHS`, `FULL_SCAN_PATHS` | see file | what the scans cover |
 | `EXCLUDE_DIRS`, `EXCLUDE_NAMES` | see file | never scanned; add your own to `EXTRA_EXCLUDE_*` |
-| `MAX_FILESIZE`, `MAX_SCANSIZE` | 400M, 1000M | ClamAV size limits |
+| `MAX_FILESIZE`, `MAX_SCANSIZE` | 400M, 1000M | ClamAV size limits; files and archives beyond them are not scanned, and the scan summary and `clamctl status` count them |
 | `NOTIFY`, `NOTIFY_CLEAN` | yes, no | notifications on detections / also on clean scans |
 | `CODESIGN_IDENTITY` | empty | keychain certificate that signs the helper |
 

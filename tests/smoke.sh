@@ -56,7 +56,7 @@ check_exit() {
 check_output() {
     local desc="$1" pat="$2" out; shift 2
     out="$("$@" 2>&1)"
-    if printf '%s' "$out" | grep -q -E -- "$pat"; then PASS=$((PASS + 1)); printf '  ok   %s\n' "$desc"
+    if grep -q -E -- "$pat" <<< "$out"; then PASS=$((PASS + 1)); printf '  ok   %s\n' "$desc"
     else FAIL=$((FAIL + 1)); printf '  FAIL %s\n       expected /%s/, got:\n%s\n' "$desc" "$pat" "$(printf '%s' "$out" | sed 's/^/       | /')"; fi
 }
 eicar() {
