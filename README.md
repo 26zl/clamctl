@@ -161,6 +161,19 @@ The SIP exclusion list and the `--fdpass --multiscan` combination come from
 - macOS 13 or later (what Homebrew supports), Apple Silicon or Intel.
 - [Homebrew](https://brew.sh) and the Xcode Command Line Tools (Homebrew
   installs them).
+- On Intel, Homebrew has had no ready-made packages since September 2026, so
+  `clamctl install` compiles ClamAV and its dependencies, which takes hours.
+  Installing the official package first avoids that. Download
+  `clamav-<version>.macos.universal.pkg` from the
+  [ClamAV releases](https://github.com/Cisco-Talos/clamav/releases), then:
+
+  ```text
+  sudo installer -pkg clamav-<version>.macos.universal.pkg -target /
+  mkdir -p /usr/local/opt /usr/local/var/lib/clamav
+  ln -s /usr/local/clamav /usr/local/opt/clamav
+  ```
+
+  `brew upgrade clamav` does not update it; install the newer package instead.
 - Tested end to end on macOS 26 (Apple Silicon). CI runs the offline test
   suites on macOS 26, macOS 15 and macOS 15 Intel runners. On Intel the
   background priority still keeps scans out of the way, but there are no

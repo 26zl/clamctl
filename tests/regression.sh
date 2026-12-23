@@ -317,6 +317,18 @@ watch_log_is_rotated() {
     head -c 1100000 /dev/zero > "$LOG_DIR/scan-watch.log"
     rotate_logs && [ -f "$LOG_DIR/scan-watch.log.1" ] && [ ! -s "$LOG_DIR/scan-watch.log" ]
 }
+editor_with_arguments_or_spaces() {
+    cat > "$TMP/my editor" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$@" > "$EDITOR_ARGS"
+STUB
+    chmod +x "$TMP/my editor"
+    ln -sf "$TMP/my editor" "$TMP/editor"
+    export EDITOR_ARGS="$TMP/editor.args"
+    require_installed() { :; }; cmd_apply() { :; }
+    EDITOR="$TMP/editor --wait" cmd_config edit && [ "$(cat "$EDITOR_ARGS")" = "--wait"$'\n'"$CONF_FILE" ] &&
+        EDITOR="$TMP/my editor" cmd_config edit && [ "$(cat "$EDITOR_ARGS")" = "$CONF_FILE" ]
+}
 check 'files over the size limits are listed, not reported as scanned clean' oversized_is_not_clean
 check 'a limit alert next to a real error still fails the scan' oversized_with_error_stays_failed
 check 'old signatures are flagged on the scan result' stale_signatures_are_flagged
@@ -325,6 +337,7 @@ check 'install rejects an unknown mode before touching the configuration' instal
 check 'terminal escapes in file names are not printed' terminal_escapes_are_neutralised
 check 'notification text cannot break out of the AppleScript string' notification_text_cannot_inject
 check 'the watched-folder log is rotated' watch_log_is_rotated
+check 'config edit accepts an editor with arguments or spaces in its path' editor_with_arguments_or_spaces
 
 printf '\npassed: %s  failed: %s\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]

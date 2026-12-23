@@ -1222,6 +1222,7 @@ cmd_install() {
     say "${B}Installing clamctl${N}"
     if [ ! -x "$BREW_PREFIX/opt/clamav/bin/clamscan" ]; then
         say "Installing ClamAV with Homebrew..."
+        [ "$BREW_PREFIX" = /usr/local ] && note "Homebrew has no ready-made packages for Intel, so this builds from source and can take hours (faster way: README, Requirements)"
         brew install clamav || die "brew install clamav failed"
     fi
     ensure_dirs
@@ -1804,11 +1805,18 @@ cmd_log() {
     if [ -n "$follow" ]; then tail -n 30 -f "$f" | printable; else tail -n 40 "$f" | printable; fi
 }
 
+# EDITOR may be a program with arguments ("code --wait") or a path that contains spaces.
+edit_config() {
+    local editor="${EDITOR:-vi}"
+    if command -v "$editor" >/dev/null 2>&1; then "$editor" "$CONF_FILE"
+    else /bin/sh -c "$editor \"\$1\"" sh "$CONF_FILE"; fi
+}
+
 cmd_config() {
     require_installed
     case "${1:-}" in
         path) say "$CONF_FILE" ;;
-        edit) "${EDITOR:-vi}" "$CONF_FILE" && cmd_apply ;;
+        edit) edit_config && cmd_apply ;;
         *) cat "$CONF_FILE" ;;
     esac
 }
