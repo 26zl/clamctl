@@ -12,6 +12,7 @@ CLAMCTL_HOME="${CLAMCTL_HOME:-$HOME/.clamctl}"
 LOG_DIR="${CLAMCTL_LOG_DIR:-$HOME/Library/Logs/clamctl}"
 LAUNCH_AGENTS_DIR="${CLAMCTL_LAUNCH_AGENTS:-$HOME/Library/LaunchAgents}"
 LAUNCHCTL="${CLAMCTL_LAUNCHCTL:-/bin/launchctl}"
+OSASCRIPT="${CLAMCTL_OSASCRIPT:-/usr/bin/osascript}"
 
 CONF_FILE="$CLAMCTL_HOME/clamctl.conf"
 BIN_DIR="$CLAMCTL_HOME/bin"
@@ -29,6 +30,7 @@ LABEL_PREFIX="local.clamctl"
 DOMAIN="gui/$(id -u)"
 QUARANTINE_SUFFIX=".clamctl-quarantined"
 QUARANTINE_REGEX='\.clamctl-quarantined$'
+SIGNATURE_MAX_AGE=604800
 
 resolve_path() {
     local p="$1" link dir
@@ -73,8 +75,13 @@ rotate_logs() {
     local f
     rotate_log "$LOG_DIR/clamctl.log" 2000000
     for f in "$LOG_DIR"/launchd-*.log; do [ -f "$f" ] && rotate_log "$f" 500000; done
+    # The watched-folder job appends enumeration errors here even when no scan follows.
+    rotate_log "$LOG_DIR/scan-watch.log" 1000000
     return 0
 }
+
+# Control characters in file names must not reach the terminal as escape sequences.
+printable() { LC_ALL=C tr '\000-\010\013-\037\177' '?'; }
 
 now() { date +%s; }
 fmt_time() { date -r "$1" '+%Y-%m-%d %H:%M'; }
@@ -493,7 +500,7 @@ runner_stamp() {
 }
 
 runner_signed() {
-    codesign -dv "$RUNNER" 2>&1 | grep -q '^Authority='
+    grep -q '^Authority=' <<< "$(codesign -dv "$RUNNER" 2>&1)"
 }
 
 build_runner() {
@@ -574,7 +581,7 @@ write_clamd_conf() {
         printf 'ConcurrentDatabaseReload no\n'
         printf 'MaxScanSize %s\nMaxFileSize %s\nMaxDirectoryRecursion 30\n' "$MAX_SCANSIZE" "$MAX_FILESIZE"
         printf 'FollowDirectorySymlinks no\nFollowFileSymlinks yes\nCrossFilesystems yes\n'
-        printf 'Bytecode yes\n'
+        printf 'Bytecode yes\nAlertExceedsMax yes\n'
         if [ "$DETECT_PUA" = yes ]; then
             printf 'DetectPUA yes\n'
             for cat in "${PUA_CATEGORIES[@]}"; do [ -n "$cat" ] && printf 'IncludePUA %s\n' "$cat"; done
@@ -741,13 +748,14 @@ clamd_wait() {
 notify() {
     [ "$NOTIFY" = yes ] || return 0
     [ "${CLAMCTL_NOTIFY:-yes}" = no ] && return 0
-    local script
-    script="display notification \"$(as_escape "$2")\" with title \"ClamAV\" subtitle \"$(as_escape "$1")\""
+    local script text
+    text="$(printf '%s' "$2" | tr '\000-\037\177' ' ')"
+    script="display notification \"$(as_escape "$text")\" with title \"ClamAV\" subtitle \"$(as_escape "$1")\""
     [ -n "$3" ] && script="$script sound name \"$3\""
-    /usr/bin/osascript -e "$script" >/dev/null 2>&1 || true
+    "$OSASCRIPT" -e "$script" >/dev/null 2>&1 || true
 }
 
-on_battery() { pmset -g batt 2>/dev/null | head -1 | grep -q "Battery Power"; }
+on_battery() { [[ "$(pmset -g batt 2>/dev/null | head -1)" == *"Battery Power"* ]]; }
 
 paused_until() { state_get pause until; }
 is_paused() {
@@ -774,7 +782,7 @@ db_mtime() { local f; f="$(db_file daily)"; [ -n "$f" ] && stat -f %m "$f"; }
 engine_outdated() {
     # freshclam warns when the ClamAV engine itself is behind; look at its last run only.
     [ -f "$LOG_DIR/freshclam.log" ] || return 1
-    awk '/ClamAV update process started/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }' "$LOG_DIR/freshclam.log" | grep -q 'OUTDATED'
+    grep -q 'OUTDATED' <<< "$(awk '/ClamAV update process started/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }' "$LOG_DIR/freshclam.log")"
 }
 
 acquire_lock() {
@@ -859,7 +867,8 @@ build_scan_cmd() {
     else
         SCAN_CMD=("$CLAMSCAN" --recursive --stdout --database="$DATABASE_DIR"
                   --max-filesize="$MAX_FILESIZE" --max-scansize="$MAX_SCANSIZE"
-                  --follow-dir-symlinks=1 --follow-file-symlinks=1 --exclude="$QUARANTINE_REGEX")
+                  --follow-dir-symlinks=1 --follow-file-symlinks=1 --alert-exceeds-max=yes
+                  --exclude="$QUARANTINE_REGEX")
         if [ "$DETECT_PUA" = yes ]; then
             SCAN_CMD+=(--detect-pua)
             for cat in "${PUA_CATEGORIES[@]}"; do [ -n "$cat" ] && SCAN_CMD+=(--include-pua="$cat"); done
@@ -890,9 +899,11 @@ run_scanner() {
         /: Excluded$/      { excluded++; next }
         /: Symbolic link$/ { next }
         /^$/               { next }
+        /: Virus\(es\) detected ERROR$/ { next }
+        /: Heuristics\.Limits\.Exceeded[^ ]* FOUND$/ { skipped++; sub(/ FOUND$/, ""); print "CLAMCTL_SKIPPED " $0; next }
         / FOUND$/          { found++; print; next }
         { print }
-        END { printf "CLAMCTL_COUNTS ok=%d found=%d excluded=%d\n", ok, found, excluded }
+        END { printf "CLAMCTL_COUNTS ok=%d found=%d excluded=%d skipped=%d\n", ok, found, excluded, skipped }
     ' > "$out"
     pipeline_status=("${PIPESTATUS[@]}")
     SCAN_EXIT="${pipeline_status[0]}"
@@ -920,7 +931,7 @@ scan_paths() {
     # Returns 0 clean, 1 threats found, 2 scan did not complete.
     local kind="$1" action="$2" scan_args=(); shift 2
     case "${1:-}" in --file-list=*) scan_args=("$1"); shift ;; *) scan_args=("$@") ;; esac
-    local out="$LOG_DIR/scan-$kind.log" start end scanned found errors denied completed=no line path sig id status heuristic
+    local out="$LOG_DIR/scan-$kind.log" start end scanned found errors denied skipped sigtime stale=no completed=no line path sig id status heuristic
     local threats=0 quarantined=0 reported=0 failed=0
     mkdir -p "$LOG_DIR"
     rotate_logs
@@ -936,7 +947,14 @@ scan_paths() {
     errors="$(grep -c -E 'ERROR|WARNING|Can.t (open|access)|Permission denied|Operation not permitted|Access denied' "$out")"
     denied="$(grep -c 'Operation not permitted' "$out")"
     scanned=$((scanned + found))
+    # Files over the size or archive limits are alerted on, so they show up here instead of passing as clean.
+    skipped="$(sed -n 's/^CLAMCTL_COUNTS .*skipped=\([0-9]*\).*/\1/p' "$out")"; skipped="${skipped:-0}"
+    if [ "$skipped" -gt 0 ] && [ "$found" -eq 0 ] && [ "$errors" -eq 0 ] && { [ "$SCAN_EXIT" = 1 ] || [ "$SCAN_EXIT" = 2 ]; }; then
+        SCAN_EXIT=0
+    fi
     case "$SCAN_EXIT" in 0|1) completed=yes ;; esac
+    sigtime="$(db_mtime)"
+    if [ -n "$sigtime" ] && [ $(( end - sigtime )) -gt "$SIGNATURE_MAX_AGE" ]; then stale=yes; fi
     # clamscan happily reports "clean" with an unreadable database; treat that as a failed scan.
     if grep -q '^Known viruses: 0$' "$out"; then
         completed=no
@@ -965,6 +983,7 @@ scan_paths() {
     SCAN_RESULT_SCANNED="$scanned"; SCAN_RESULT_THREATS="$threats"; SCAN_RESULT_QUARANTINED="$quarantined"
     SCAN_RESULT_REPORTED="$reported"; SCAN_RESULT_FAILED="$failed"; SCAN_RESULT_ERRORS="$errors"
     SCAN_RESULT_DENIED="$denied"; SCAN_RESULT_DURATION=$((end - start)); SCAN_RESULT_COMPLETED="$completed"
+    SCAN_RESULT_SKIPPED="$skipped"; SCAN_RESULT_STALE="$stale"; SCAN_RESULT_SIGAGE="$(fmt_age "${sigtime:-$end}")"
     SCAN_RESULT_LOG="$out"
 
     if [ "$completed" = yes ]; then
@@ -973,7 +992,7 @@ scan_paths() {
         status=failed
     fi
     case "$kind" in
-        quick|full|manual) state_set "last_$kind" "time=$end" "status=$status" "scanned=$scanned" "threats=$threats" "errors=$errors" "denied=$denied" "duration=$((end - start))" ;;
+        quick|full|manual) state_set "last_$kind" "time=$end" "status=$status" "scanned=$scanned" "threats=$threats" "errors=$errors" "denied=$denied" "skipped=$skipped" "stale=$stale" "duration=$((end - start))" ;;
         watch) state_set last_watch "time=$end" "status=$status" "scanned=$scanned" "threats=$threats" ;;
     esac
     log "scan $kind finished: $status, $scanned files, $threats threats, $errors errors, $(fmt_duration $((end - start)))"
@@ -992,8 +1011,11 @@ scan_paths() {
         notify "Scan failed" "The $kind scan did not complete. See: clamctl log scan"
         return 2
     fi
+    if [ "$stale" = yes ] && [ "$kind" != watch ]; then
+        notify "Signatures out of date" "Last updated $SCAN_RESULT_SIGAGE ago, so new malware may be missed. See: clamctl update"
+    fi
     [ "$threats" -gt 0 ] && return 1
-    [ "$NOTIFY_CLEAN" = yes ] && [ "$kind" != watch ] && notify "Scan finished" "$kind scan: $scanned files, no threats"
+    [ "$NOTIFY_CLEAN" = yes ] && [ "$kind" != watch ] && notify "Scan finished" "$kind scan: $scanned files, no threats$([ "$skipped" -gt 0 ] && printf ', %s not scanned (over limits)' "$skipped")"
     return 0
 }
 
@@ -1007,6 +1029,8 @@ print_scan_summary() {
     say ""
     say "${B}Scan finished:${N} $label"
     printf '  %-16s %s\n' "Files scanned" "$SCAN_RESULT_SCANNED"
+    [ "$SCAN_RESULT_SKIPPED" -gt 0 ] && printf '  %-16s %s%s%s (over the size or archive limits, listed in the log)\n' "Not scanned" "$Y" "$SCAN_RESULT_SKIPPED" "$N"
+    [ "$SCAN_RESULT_STALE" = yes ] && printf '  %-16s %sout of date, updated %s ago: run clamctl update%s\n' "Signatures" "$Y" "$SCAN_RESULT_SIGAGE" "$N"
     [ "$SCAN_RESULT_THREATS" -gt 0 ] && printf '  %-16s %s quarantined, %s reported only, %s could not be quarantined\n' "Threats" "$SCAN_RESULT_QUARANTINED" "$SCAN_RESULT_REPORTED" "$SCAN_RESULT_FAILED"
     if [ "$SCAN_RESULT_DENIED" -gt 0 ]; then
         printf '  %-16s %s (%s not permitted: see clamctl fda)\n' "Errors" "$SCAN_RESULT_ERRORS" "$SCAN_RESULT_DENIED"
@@ -1021,8 +1045,8 @@ print_scan_summary() {
 
 # Quarantine: files are neutralised where they are (renamed, mode 000) so a
 # job holding Full Disk Access never copies protected data anywhere else.
-valid_id() { printf '%s' "$1" | grep -q -E '^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$'; }
-valid_perm() { printf '%s' "$1" | grep -q -E '^[0-7]{1,4}$'; }
+valid_id() { [[ "$1" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$ ]]; }
+valid_perm() { [[ "$1" =~ ^[0-7]{1,4}$ ]]; }
 manifest_safe() { case "$1" in *$'\t'*|*$'\n'*|*$'\r'*) return 1 ;; esac; }
 quarantine_target_ok() { case "$1" in *"$QUARANTINE_SUFFIX") [ -n "$1" ] ;; *) return 1 ;; esac; }
 manifest_line() { awk -F'\t' -v id="$1" '$1 == id' "$MANIFEST" 2>/dev/null | head -1; }
@@ -1067,7 +1091,7 @@ cmd_quarantine() {
         list|ls)
             if [ ! -s "$MANIFEST" ]; then say "Quarantine is empty."; return 0; fi
             printf '%-22s %-20s %-36s %s\n' "ID" "DATE" "SIGNATURE" "ORIGINAL PATH"
-            awk -F'\t' '{ printf "%-22s %-20s %-36s %s\n", $1, $2, substr($3, 1, 36), $5 }' "$MANIFEST"
+            awk -F'\t' '{ printf "%-22s %-20s %-36s %s\n", $1, $2, substr($3, 1, 36), $5 }' "$MANIFEST" | printable
             say ""
             say "Files stay next to where they were found, renamed with $QUARANTINE_SUFFIX and made unreadable."
             ;;
@@ -1093,7 +1117,7 @@ cmd_quarantine() {
             fi
             manifest_drop "$id" || die "file restored, but could not update quarantine records"
             log "restored $id to $orig"
-            ok "Restored $orig"
+            ok "Restored $(printf '%s' "$orig" | printable)"
             warn "the file was flagged by ClamAV; only restore files you trust"
             ;;
         delete|rm)
@@ -1135,7 +1159,7 @@ cmd_threats() {
     case "$n" in ''|*[!0-9]*) die "usage: clamctl threats [COUNT]" ;; esac
     if [ ! -s "$THREAT_LOG" ]; then say "No threats recorded."; return 0; fi
     printf '%-20s %-7s %-34s %-30s %s\n' "DATE" "SCAN" "SIGNATURE" "ACTION" "PATH"
-    tail -n "$n" "$THREAT_LOG" | awk -F'\t' '{ printf "%-20s %-7s %-34s %-30s %s\n", $1, $2, substr($3, 1, 34), $4, $5 }'
+    tail -n "$n" "$THREAT_LOG" | awk -F'\t' '{ printf "%-20s %-7s %-34s %-30s %s\n", $1, $2, substr($3, 1, 34), $4, $5 }' | printable
     say ""
     say "Quarantine a reported file: clamctl quarantine add PATH · restore one: clamctl quarantine restore ID"
 }
@@ -1190,6 +1214,7 @@ cmd_install() {
             *) die "usage: clamctl install [--mode=light|daemon]" ;;
         esac
     done
+    case "$mode" in ''|light|daemon) ;; *) die "usage: clamctl install [--mode=light|daemon]" ;; esac
     [ "$(uname -s)" = Darwin ] || die "clamctl only runs on macOS"
     detect_brew
     [ -n "$BREW_PREFIX" ] || die "Homebrew is required: https://brew.sh"
@@ -1197,6 +1222,7 @@ cmd_install() {
     say "${B}Installing clamctl${N}"
     if [ ! -x "$BREW_PREFIX/opt/clamav/bin/clamscan" ]; then
         say "Installing ClamAV with Homebrew..."
+        [ "$BREW_PREFIX" = /usr/local ] && note "Homebrew has no ready-made packages for Intel, so this builds from source and can take hours (faster way: README, Requirements)"
         brew install clamav || die "brew install clamav failed"
     fi
     ensure_dirs
@@ -1488,6 +1514,7 @@ cmd_scan_new() {
         round=$((round + 1)); rc=0; count=0
         if ! watch_candidates > "$tmpkeys"; then
             log "watch: could not enumerate eligible files; files will be retried (see scan-watch.log)"
+            [ "$(state_get last_watch status)" = failed ] || notify "Downloads are not being watched" "New files cannot be listed, so they are not scanned. See: clamctl log scan-watch"
             state_set last_watch "time=$(now)" "status=failed" "scanned=0" "threats=0"
             rc=2; break
         fi
@@ -1534,6 +1561,7 @@ cmd_status() {
     if db_present; then
         daily="$(db_version_of daily)"; main="$(db_version_of main)"; age="$(db_mtime)"
         printf '  %-14s daily %s, main %s (updated %s ago)\n' "Signatures" "${daily:-?}" "${main:-?}" "$(fmt_age "${age:-0}")"
+        [ $(( $(now) - ${age:-0} )) -gt "$SIGNATURE_MAX_AGE" ] && note "Signatures are out of date, so scans may miss recent malware: clamctl update"
     else
         bad "No signature database. Run: clamctl update"
     fi
@@ -1555,6 +1583,7 @@ cmd_status() {
     if agent_loaded watch; then printf '· job loaded'; else printf '· %sjob not loaded%s' "$R" "$N"; fi
     t="$(state_get last_watch time)"
     [ -n "$t" ] && printf ' · last check %s' "$(fmt_time "$t")"
+    [ "$(state_get last_watch status)" = failed ] && printf ' %sfailed (clamctl log scan-watch)%s' "$R" "$N"
     printf '\n'
 
     for kind in quick full; do
@@ -1565,6 +1594,8 @@ cmd_status() {
             printf '  %-14s last %s: %s, %s files in %s' "$label" "$(fmt_time "$t")" "$st" "$(state_get "last_$kind" scanned)" "$(fmt_duration "$(state_get "last_$kind" duration)")"
             d="$(state_get "last_$kind" denied)"
             [ -n "$d" ] && [ "$d" != 0 ] && printf ' · %ssome locations not permitted (clamctl fda)%s' "$Y" "$N"
+            d="$(state_get "last_$kind" skipped)"
+            [ -n "$d" ] && [ "$d" != 0 ] && printf ' · %s%s files over the size limits not scanned%s' "$Y" "$d" "$N"
             printf '\n'
         else
             printf '  %-14s not run yet\n' "$label"
@@ -1629,7 +1660,7 @@ cmd_doctor() {
     else bad "Helper binary missing (clamctl apply)"; problems=1; fi
     if db_present; then
         v="$(db_mtime)"
-        if [ $(( $(now) - v )) -gt 604800 ]; then bad "Signatures are $(fmt_age "$v") old (clamctl update)"; problems=1
+        if [ $(( $(now) - v )) -gt "$SIGNATURE_MAX_AGE" ]; then bad "Signatures are $(fmt_age "$v") old (clamctl update)"; problems=1
         else ok "Signatures updated $(fmt_age "$v") ago (daily $(db_version_of daily))"; fi
     else
         bad "No signature database (clamctl update)"; problems=1
@@ -1771,14 +1802,21 @@ cmd_log() {
         *) die "usage: clamctl log [clamctl|freshclam|clamd|scan|scan-KIND|launchd-JOB] [-f]" ;;
     esac
     { [ -n "$f" ] && [ -f "$f" ]; } || die "no log yet for $name (logs live in $(tilde "$LOG_DIR"))"
-    if [ -n "$follow" ]; then tail -n 30 -f "$f"; else tail -n 40 "$f"; fi
+    if [ -n "$follow" ]; then tail -n 30 -f "$f" | printable; else tail -n 40 "$f" | printable; fi
+}
+
+# EDITOR may be a program with arguments ("code --wait") or a path that contains spaces.
+edit_config() {
+    local editor="${EDITOR:-vi}"
+    if command -v "$editor" >/dev/null 2>&1; then "$editor" "$CONF_FILE"
+    else /bin/sh -c "$editor \"\$1\"" sh "$CONF_FILE"; fi
 }
 
 cmd_config() {
     require_installed
     case "${1:-}" in
         path) say "$CONF_FILE" ;;
-        edit) "${EDITOR:-vi}" "$CONF_FILE" && cmd_apply ;;
+        edit) edit_config && cmd_apply ;;
         *) cat "$CONF_FILE" ;;
     esac
 }

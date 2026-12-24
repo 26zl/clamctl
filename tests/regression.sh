@@ -262,5 +262,82 @@ check 'quarantine ignores a record forged through a newline in a file name' forg
 check 'confirmed detection is quarantined' confirmed_record
 check 'watch and manual scans respect the same live lock' shared_lock
 
+oversized_is_not_clean() {
+    local rc
+    printf '%s: Heuristics.Limits.Exceeded.MaxFileSize FOUND\n%s: Virus(es) detected ERROR\nSCAN SUMMARY\nKnown viruses: 1\n' "$TMP/huge" "$TMP/huge" > "$FAKE_OUTPUT"
+    FAKE_EXIT=2
+    scan_paths manual quarantine "$TMP"; rc=$?
+    [ "$rc" = 0 ] && [ "$SCAN_RESULT_SKIPPED" = 1 ] && [ "$SCAN_RESULT_THREATS" = 0 ] && [ ! -s "$MANIFEST" ] &&
+        [ "$(state_get last_manual skipped)" = 1 ] && grep -q '^CLAMCTL_SKIPPED .*huge' "$LOG_DIR/scan-manual.log" &&
+        grep -Fx -- --alert-exceeds-max=yes "$FAKE_ARGS"
+}
+oversized_with_error_stays_failed() {
+    local rc
+    printf '%s: Heuristics.Limits.Exceeded.MaxFileSize FOUND\n%s: Virus(es) detected ERROR\n%s: Access denied\nSCAN SUMMARY\nKnown viruses: 1\n' "$TMP/huge" "$TMP/huge" "$TMP/locked" > "$FAKE_OUTPUT"
+    FAKE_EXIT=2
+    scan_paths manual report "$TMP"; rc=$?
+    [ "$rc" = 2 ] && [ "$(state_get last_manual status)" = failed ]
+}
+stale_signatures_are_flagged() {
+    db_mtime() { printf '%s' $(( $(now) - 9 * 86400 )); }
+    printf 'SCAN SUMMARY\nKnown viruses: 1\n' > "$FAKE_OUTPUT"
+    FAKE_EXIT=0
+    scan_paths manual report "$TMP" && [ "$SCAN_RESULT_STALE" = yes ] && [ "$(state_get last_manual stale)" = yes ] &&
+        grep -q 'out of date' <<< "$(print_scan_summary)"
+}
+fresh_signatures_are_not_flagged() {
+    db_mtime() { now; }
+    printf 'SCAN SUMMARY\nKnown viruses: 1\n' > "$FAKE_OUTPUT"
+    FAKE_EXIT=0
+    scan_paths manual report "$TMP" && [ "$SCAN_RESULT_STALE" = no ] && ! grep -q 'out of date' <<< "$(print_scan_summary)"
+}
+install_rejects_unknown_mode() {
+    rejects cmd_install --mode='x|y' && rejects cmd_install --mode=bogus && ! grep -q '^MODE=.*[xb]' "$CONF_FILE"
+}
+terminal_escapes_are_neutralised() {
+    local out name="evil"$'\033'"]0;pwned"$'\007'
+    record_threat quick Synthetic.Signature reported "$TMP/$name"
+    out="$(cmd_threats)"
+    grep -q 'evil' <<< "$out" && ! grep -q "$(printf '\033')" <<< "$out"
+}
+notification_text_cannot_inject() {
+    local rc args="$TMP/osascript.args"
+    cat > "$TMP/osascript" <<'STUB'
+#!/bin/bash
+printf '%s\0' "$@" > "$OSA_ARGS"
+STUB
+    chmod +x "$TMP/osascript"
+    OSASCRIPT="$TMP/osascript" OSA_ARGS="$args" NOTIFY=yes CLAMCTL_NOTIFY=yes
+    export OSA_ARGS
+    notify "Threat" 'a" & do shell script "touch /tmp/x" & "'$'\n'"b\\" Basso
+    [ "$(tr -cd '\0' < "$args" | wc -c | tr -d ' ')" = 2 ] &&
+        grep -aF $'a\\" & do shell script \\"touch /tmp/x\\" & \\" b\\\\' "$args" >/dev/null
+}
+watch_log_is_rotated() {
+    head -c 1100000 /dev/zero > "$LOG_DIR/scan-watch.log"
+    rotate_logs && [ -f "$LOG_DIR/scan-watch.log.1" ] && [ ! -s "$LOG_DIR/scan-watch.log" ]
+}
+editor_with_arguments_or_spaces() {
+    cat > "$TMP/my editor" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$@" > "$EDITOR_ARGS"
+STUB
+    chmod +x "$TMP/my editor"
+    ln -sf "$TMP/my editor" "$TMP/editor"
+    export EDITOR_ARGS="$TMP/editor.args"
+    require_installed() { :; }; cmd_apply() { :; }
+    EDITOR="$TMP/editor --wait" cmd_config edit && [ "$(cat "$EDITOR_ARGS")" = "--wait"$'\n'"$CONF_FILE" ] &&
+        EDITOR="$TMP/my editor" cmd_config edit && [ "$(cat "$EDITOR_ARGS")" = "$CONF_FILE" ]
+}
+check 'files over the size limits are listed, not reported as scanned clean' oversized_is_not_clean
+check 'a limit alert next to a real error still fails the scan' oversized_with_error_stays_failed
+check 'old signatures are flagged on the scan result' stale_signatures_are_flagged
+check 'current signatures are not flagged' fresh_signatures_are_not_flagged
+check 'install rejects an unknown mode before touching the configuration' install_rejects_unknown_mode
+check 'terminal escapes in file names are not printed' terminal_escapes_are_neutralised
+check 'notification text cannot break out of the AppleScript string' notification_text_cannot_inject
+check 'the watched-folder log is rotated' watch_log_is_rotated
+check 'config edit accepts an editor with arguments or spaces in its path' editor_with_arguments_or_spaces
+
 printf '\npassed: %s  failed: %s\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]
